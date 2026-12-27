@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add research-question briefs with a bounded review shortlist, source checks, and numbered feedback. A reader or assistant makes the final selections.
+- Preserve the complete Gmail window alongside daily additions. Reject incomplete retrieval and parse failures before updating state. Compare DOI and Unicode title identities across runs.
+- Resolve aliases and term boundaries, restrict journal bonuses to relevant topics, and learn similarity from deliberate feedback.
+- Add optional read-only comparisons against local bibliography and note metadata, with coverage checks for historical summaries.
+
 ## v0.2.89 - 2026-05-31
 
 - Mark this repository as ready for alpha demonstration and early user testing.

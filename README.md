@@ -20,6 +20,7 @@ Created by [Xin Liu](https://github.com/RunningXinLiu).
 
 中文资料：
 
+- [按研究问题生成中文周报](references/research-brief.md) · [研究问题示例](examples/research_questions.json) · [按编号反馈](references/triage-feedback.md)
 - [中文用户手册（带图总览）](docs/user_manual.zh.md)
 - [中文用户手册 HTML](docs/user_manual.zh.html)
 - [中文用户手册 PDF](docs/user_manual.zh.pdf)
@@ -35,6 +36,12 @@ Created by [Xin Liu](https://github.com/RunningXinLiu).
 - [Obsidian clean/full 边界图](docs/assets/obsidian-mode-decision.zh.png)
 - [中文手册预览图](docs/user_manual.zh.preview.png)
 - [功能截图目录](docs/screenshots)
+
+## Research-question briefs
+
+For an existing Gmail project, adapt the [sample questions](examples/research_questions.json) in the project's private `profiles/research_questions.json`. Run `python -m scholar_alert_reader.research_brief --help` for the CLI. See the [workflow](references/research-brief.md) for capture, review and numbered feedback.
+
+The reader checks a complete 14-day window before ranking. A reader or assistant reviews the shortlist and selects up to three priority papers. Optional local Zotero and Obsidian comparisons never modify either library. No model service is required by the Python package.
 
 ## Product Boundary (v2)
 

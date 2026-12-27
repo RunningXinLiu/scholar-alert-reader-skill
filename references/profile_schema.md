@@ -87,8 +87,7 @@ python3 scripts/scholar_reader.py profile-doctor \
     "positive_weight": 4,
     "negative_weight": 5,
     "min_overlap": 3,
-    "max_seed_papers": 40,
-    "seed_tiers": ["Must read"]
+    "max_seed_papers": 40
   },
   "limits": {
     "must_read": 5,
@@ -110,11 +109,11 @@ python3 scripts/scholar_reader.py profile-doctor \
 }
 ```
 
-`term` matching is case-insensitive substring matching over title, author/source, alert name, and snippet. A title hit counts more than a snippet hit. If a list item is a plain string, default weight is `1`.
+Topic terms use case-insensitive word boundaries in titles and snippets, with higher title weights. Configure aliases via `"term_aliases": {"distributed acoustic sensing": ["DAS"]}`. Each concept contributes its strongest single match.
 
 `profile_meta` is product/onboarding metadata. It does not affect scoring. The CLI uses it for `list-profile-templates --format text|markdown|json` and generated onboarding copy so users can choose a starting profile without opening every JSON file.
 
-`semantic_queries` use local token-overlap matching between short natural-language intent statements and the paper title/snippet/source fields. `adaptive_ranking` then uses retained/interested library papers and feedback records as seeds: similar papers receive `positive_weight`, while papers similar to archive / less-like-this seeds receive `negative_weight`. Set `"enabled": false` to disable this feedback-similarity layer.
+Only `semantic_queries` use partial token overlap. The default scorer uses explicit interest, more-like-this, reference decisions and less-like-this signals. Machine tiers (including legacy `seed_tiers`), read status and single-paper archiving do not train similarity. Auto-derived paper terms do not add further keyword weights. Manual term preferences remain active. Set `adaptive_ranking.enabled` to false to disable similarity. The optional semantic reranker and profile tuning commands retain their own legacy feedback conventions.
 
 ## Feedback Updates
 

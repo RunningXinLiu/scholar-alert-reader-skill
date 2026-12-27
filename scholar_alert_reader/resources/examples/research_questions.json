@@ -1,0 +1,15 @@
+{
+  "questions": [
+    {
+      "name": "城市绿化与夜间温度",
+      "priority": 2,
+      "question": "树冠覆盖率如何影响热浪期间的夜间气温？",
+      "anchors": ["urban heat island", "urban greening", "tree canopy"],
+      "signals": ["nighttime", "night-time", "nocturnal", "minimum temperature"],
+      "focus": ["heat wave", "heatwave"],
+      "check": "先看温度测量高度、对照街区和夜间时段，区分地表温度与近地气温。"
+    }
+  ],
+  "challenge": ["selection bias", "confounding"],
+  "explore": ["causal inference", "natural experiment"]
+}

@@ -1,15 +1,10 @@
-"""Scoring engine extracted from core ranking path.
-
-The goal in this phase is architectural separation, not semantic redesign.
-`core.py` keeps its public surface (`score_paper`, `feedback_adjustment`,
-`adaptive_ranking_adjustment`, `build_reasons`) while the implementation now
-lives in this module with a structured, explainable score breakdown.
-"""
+"""Explainable paper scoring with one profile weight per research concept."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 import re
 from typing import Any
 
@@ -151,6 +146,54 @@ def _text_fields(paper: Any) -> dict[str, str]:
     }
 
 
+def _term_key(term: str) -> str:
+    return re.sub(r"[\s_\-‐‑‒–—]+", " ", term.casefold()).strip()
+
+
+@lru_cache(maxsize=2048)
+def _term_pattern(key: str, allow_plural: bool) -> re.Pattern[str]:
+    # ASCII boundaries also allow DAS in Chinese text such as 基于DAS的监测.
+    left = r"(?<![a-z0-9])" if re.match("[a-z0-9]", key) else ""
+    right = r"(?![a-z0-9])" if re.search("[a-z0-9]$", key) else ""
+    # Preserve common singular/plural matches, without turning DAS into DASS.
+    plural = "s?" if allow_plural and not key.endswith("s") and re.search(r"(?:^| )[a-z]{4,}$", key) else ""
+    phrase = r"[\s_\-‐‑‒–—]+".join(re.escape(word) for word in key.split())
+    return re.compile(left + phrase + plural + right, re.I)
+
+
+def _matches(term: str, text: str, *, allow_plural: bool = True) -> bool:
+    key = _term_key(term)
+    return bool(key and _term_pattern(key, allow_plural).search(text))
+
+
+def _concept_terms(items: list[dict[str, Any]], profile: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collapse duplicate weights, keeping the spellings used for evidence."""
+    spellings = {_term_key(i["term"]): i["term"] for i in items}
+    aliases = profile.get("term_aliases", {})
+    aliases = dict(aliases) if isinstance(aliases, dict) else {}
+    # Existing seismology profiles already list both forms. Avoid expanding
+    # an ambiguous acronym in other projects unless explicitly configured.
+    if "distributed acoustic sensing" in spellings and "das" in spellings:
+        aliases.setdefault("distributed acoustic sensing", ["DAS"])
+    by_key: dict[str, tuple[str, ...]] = {}
+    for full, forms in aliases.items():
+        if not isinstance(full, str) or not isinstance(forms, list):
+            continue
+        names = tuple(name.strip() for name in [full, *forms] if isinstance(name, str) and _term_key(name))
+        for name in names:
+            by_key[_term_key(name)] = names
+    selected: dict[str, dict[str, Any]] = {}
+    for item in items:
+        key = _term_key(item["term"])
+        variants = by_key.get(key, (item["term"],))
+        concept = _term_key(variants[0])
+        current = selected.get(concept)
+        strongest = current if current and current["weight"] >= item["weight"] else item
+        tags = set(item.get("tags", [])) | set((current or {}).get("tags", []))
+        selected[concept] = {**strongest, "variants": variants, "tags": sorted(tags)}
+    return list(selected.values())
+
+
 def _coerce_terms(items: Any, section: str, default_weight: int = 1) -> list[dict[str, Any]]:
     terms: list[dict[str, Any]] = []
     fallback_tags = {
@@ -235,18 +278,15 @@ def _semantic_tokens(value: str) -> set[str]:
     return {token for token in tokens if token and token not in TITLE_STOPWORDS and len(token) > 2}
 
 
-def _paper_affinity_tokens(paper: Any) -> set[str]:
-    text = " ".join(
-        [
-            str(getattr(paper, "title", "")),
-            str(getattr(paper, "snippet", "")),
-            str(getattr(paper, "authors_source", "")),
-            " ".join(getattr(paper, "alerts", [])),
-            " ".join(getattr(paper, "matched_terms", [])),
-            " ".join(getattr(paper, "tags", [])),
-        ]
-    )
-    return _semantic_tokens(text)
+@lru_cache(maxsize=128)
+def _affinity_tokens(text: str) -> frozenset[str]:
+    """Reuse only immutable content tokens, never a paper's feedback or score."""
+    return frozenset(_semantic_tokens(text))
+
+
+def _paper_affinity_tokens(paper: Any) -> frozenset[str]:
+    # Generated tags, alert names and earlier rankings are not paper content.
+    return _affinity_tokens(f"{getattr(paper, 'title', '')} {getattr(paper, 'snippet', '')}")
 
 
 def _semantic_term_hit(item: dict[str, Any], fields: dict[str, str]) -> tuple[int, str, list[str]] | None:
@@ -304,10 +344,30 @@ def _record_hit(
     )
 
 
+def _explicit_feedback_terms(feedback: dict[str, Any], profile: dict[str, Any]) -> list[dict[str, Any]]:
+    """Skip auto-extracted keywords; the originating paper already informs affinity."""
+    explicit = []
+    for item in feedback.get("terms", []):
+        if not isinstance(item, dict):
+            continue
+        sources = item.get("sources")
+        if sources == "paper" or (isinstance(sources, list) and sources and all(s == "paper" for s in sources)):
+            continue
+        term = str(item.get("term", "")).strip()
+        if term:
+            # Mixed and legacy records may contain an explicit user weight.
+            explicit.append({**item, "term": term, "weight": int(item.get("weight", 3))})
+    # Same rule as the profile: one strongest weight per concept. Prefer a
+    # newer explicit instruction when conflicting directions carry equal weight.
+    explicit.sort(key=lambda item: str(item.get("updated_at", "")), reverse=True)
+    return _concept_terms(explicit, profile)
+
+
 def feedback_adjustment(
     paper: Any,
     feedback: dict[str, Any] | None,
     lang: str = "en",
+    profile: dict[str, Any] | None = None,
 ) -> tuple[int, list[str], set[str], list[str], str | None]:
     """Apply direct feedback overrides and term-weight signals."""
 
@@ -320,7 +380,6 @@ def feedback_adjustment(
     reasons: list[str] = []
     forced_tier: str | None = None
     fields = _text_fields(paper)
-    haystack = "\n".join(fields.values())
 
     paper_feedback = feedback.get("papers", {}).get(str(getattr(paper, "id", "")))
     if isinstance(paper_feedback, dict):
@@ -363,15 +422,11 @@ def feedback_adjustment(
             tags.add("feedback")
             reasons.append(_msg(lang, "用户反馈：这篇曾被标记为 less-like-this。", "User feedback: marked less-like-this."))
 
-    for item in feedback.get("terms", []):
-        if not isinstance(item, dict):
-            continue
-        term = str(item.get("term", "")).strip()
+    for item in _explicit_feedback_terms(feedback, profile or {}):
+        term = next((v for v in item["variants"] if _matches(v, fields["title"]) or _matches(v, fields["snippet"])), None)
         if not term:
             continue
-        if term.lower() not in haystack:
-            continue
-        weight = int(item.get("weight", 3))
+        weight = item["weight"]
         direction = str(item.get("direction", "positive"))
         tags.add("feedback")
         if direction == "negative":
@@ -396,7 +451,9 @@ def adaptive_ranking_settings(profile: dict[str, Any]) -> dict[str, Any]:
         "negative_weight": int(configured.get("negative_weight", 5)),
         "min_overlap": max(2, int(configured.get("min_overlap", 3))),
         "max_seed_papers": max(1, int(configured.get("max_seed_papers", 40))),
-        "seed_tiers": [str(tier) for tier in configured.get("seed_tiers", ["Must read"])],
+        # Retain the legacy key for readers of this settings object. Machine
+        # tiers never constitute positive user feedback.
+        "seed_tiers": [],
     }
 
 
@@ -404,33 +461,24 @@ def _feedback_record_to_seed(seed_id: str, record: dict[str, Any]) -> _SeedPaper
     return _SeedPaper(
         id=str(seed_id),
         title=str(record.get("title", "") or seed_id),
-        snippet=str(record.get("note", "") or ""),
+        snippet=str(record.get("snippet", "") or ""),
         url=str(record.get("url", "") or ""),
     )
 
 
-def _feedback_paper_record(feedback: dict[str, Any] | None, paper_id: str) -> dict[str, Any]:
-    if not isinstance(feedback, dict):
-        return {}
-    return feedback.get("papers", {}).get(paper_id, {}) if isinstance(feedback.get("papers", {}), dict) else {}
-
-
-def _is_positive_seed(seed: Any, feedback: dict[str, Any] | None, seed_tiers: set[str]) -> bool:
-    record = _feedback_paper_record(feedback, seed.id)
+def _is_positive_seed(record: dict[str, Any]) -> bool:
     signals = record.get("signals", {}) if isinstance(record.get("signals", {}), dict) else {}
-    reading_status = str(record.get("reading_status", "") or "")
-    if record.get("status") == "archive" or reading_status in {"background-only", "not-relevant"} or signals.get("less_like_this"):
+    if signals.get("more_like_this"):
+        return True
+    if record.get("status") == "archive" or record.get("reading_status") == "not-relevant":
         return False
-    if record.get("status") == "interested" or signals.get("more_like_this"):
-        return True
-    if reading_status in {"reading", "read", "must-cite", "method-reference"}:
-        return True
-    return str(getattr(seed, "tier", "")) in seed_tiers
+    return record.get("status") == "interested" or record.get("reading_status") in {"must-cite", "method-reference"}
 
 
 def _is_negative_seed(record: dict[str, Any]) -> bool:
     signals = record.get("signals", {}) if isinstance(record.get("signals", {}), dict) else {}
-    return record.get("status") == "archive" or record.get("reading_status") == "not-relevant" or signals.get("less_like_this")
+    # Archiving a single paper is independent of a request for fewer like it.
+    return bool(signals.get("less_like_this"))
 
 
 def adaptive_ranking_adjustment(
@@ -446,27 +494,23 @@ def adaptive_ranking_adjustment(
     if not settings["enabled"]:
         return 0, [], set(), []
 
-    seed_tiers = set(settings["seed_tiers"])
-    library_by_id = {seed.id: seed for seed in library or [] if str(seed.id) != str(paper.id)}
-
+    records = (feedback or {}).get("papers", {})
+    if not records:
+        return 0, [], set(), []
+    library_by_id = {str(seed.id): seed for seed in library or [] if str(seed.id) in records}
     positive_seeds: list[Any] = []
-    feedback_positive_seeds: list[Any] = []
     negative_seeds: list[Any] = []
 
-    for seed in library_by_id.values():
-        if _is_positive_seed(seed, feedback, seed_tiers):
-            positive_seeds.append(seed)
-
-    for paper_id, record in (feedback or {}).get("papers", {}).items():
+    for paper_id, record in records.items():
         if not isinstance(record, dict) or str(paper_id) == str(paper.id):
             continue
         seed = library_by_id.get(str(paper_id)) or _feedback_record_to_seed(str(paper_id), record)
         if _is_negative_seed(record):
             negative_seeds.append(seed)
-        elif str(record.get("status", "")) == "interested" or str((record.get("signals", {}) or {}).get("more_like_this")) == "True":
-            feedback_positive_seeds.append(seed)
+        elif _is_positive_seed(record):
+            positive_seeds.append(seed)
 
-    positive_seeds = list({seed.id: seed for seed in feedback_positive_seeds + positive_seeds}.values())[: settings["max_seed_papers"]]
+    positive_seeds = positive_seeds[: settings["max_seed_papers"]]
     negative_seeds = negative_seeds[: settings["max_seed_papers"]]
 
     if not positive_seeds and not negative_seeds:
@@ -486,7 +530,7 @@ def adaptive_ranking_adjustment(
             overlap_count = len(overlap)
             if overlap_count < settings["min_overlap"]:
                 continue
-            score = overlap_count * 100 + (50 if str(getattr(seed, "tier", "")) == "Must read" else 0)
+            score = overlap_count
             if score > best_score:
                 best_seed = seed
                 best_overlap = overlap
@@ -524,9 +568,9 @@ def adaptive_ranking_adjustment(
         reasons.append(
             _msg(
                 lang,
-                f"反馈相似度降权：和已归档论文 `{getattr(negative_seed, 'title', '')}` 共享 {len(negative_overlap)} 个关键词"
+                f"反馈相似度降权：和用户要求减少推荐的论文 `{getattr(negative_seed, 'title', '')}` 共享 {len(negative_overlap)} 个关键词"
                 f"（{', '.join(negative_overlap[:6])}）。",
-                f"Feedback similarity penalty: shares {len(negative_overlap)} keywords with archived paper `{getattr(negative_seed, 'title', '')}`"
+                f"Feedback similarity penalty: shares {len(negative_overlap)} keywords with a less-like-this paper `{getattr(negative_seed, 'title', '')}`"
                 f" ({', '.join(negative_overlap[:6])}).",
             )
         )
@@ -577,36 +621,31 @@ def score_paper(
     components: list[ScoreComponent] = []
     score = 0
 
-    for item in positive:
-        if item["section"] == "watch_authors":
-            continue
-        term = item["term"]
-        needle = str(term).lower()
-        if not needle:
-            continue
-        exact_match = False
-        for field_name, field_text in fields.items():
-            if needle in field_text:
-                weight = int(item.get("weight", 1))
-                if field_name == "title":
-                    weight *= 2
-                elif field_name == "alerts" and item["section"] == "watch_authors":
-                    weight *= 2
-                score += weight
-                hits.append(_TermHit(term, weight, item["section"], field_name, item.get("tags", [])))
-                _record_hit(
-                    components,
-                    item["section"],
-                    weight,
-                    field_name,
-                    term,
-                    _msg(lang, f"标题/摘要命中：`{term}`。", f"Title/abstract matched `{term}`."),
-                    field_name,
-                )
-                exact_match = True
-                break
-        if not exact_match:
-            semantic = _semantic_term_hit(item, fields)
+    # A surname, journal name or the subscription itself is not evidence of
+    # a topic. Author and venue signals have their own rules below.
+    content = {key: fields[key] for key in ("title", "snippet")}
+    topics = [i for i in positive if i["section"] not in {"watch_authors", "runtime_boost"}]
+    boosts = [i for i in positive if i["section"] == "runtime_boost"]
+    for item in _concept_terms(topics, profile) + _concept_terms(boosts, profile):
+        for field_name, field_text in content.items():
+            term = next((v for v in item["variants"] if _matches(v, field_text)), None)
+            if not term:
+                continue
+            weight = item["weight"] * (2 if field_name == "title" else 1)
+            score += weight
+            hits.append(_TermHit(term, weight, item["section"], field_name, item["tags"]))
+            _record_hit(
+                components, item["section"], weight, field_name, term,
+                _msg(lang, f"标题/摘要命中：`{term}`。", f"Title/abstract matched `{term}`."),
+                field_name,
+            )
+            break
+        else:
+            # Only explicitly requested semantic queries allow partial overlap.
+            if item["section"] != "semantic_queries":
+                continue
+            term = item["term"]
+            semantic = _semantic_term_hit(item, content)
             if semantic:
                 weight, field_name, overlap = semantic
                 score += weight
@@ -622,16 +661,27 @@ def score_paper(
                     field_name,
                 )
 
+    # Venue preferences apply only to research-topic matches in title/snippet.
+    topic_terms = profile.get("venue_topic_terms", [])
+    topic_match = any(_matches(str(t), value) for t in topic_terms for value in content.values())
+    if topic_match:
+        source = fields.get("authors_source", "")
+        # Prefer the longest journal name so Nature Communications does not also
+        # receive a Nature bonus. Require the venue field, not title mentions.
+        venue_text = re.split(r"\s+[–—-]\s+", source, maxsplit=1)[-1] if re.search(r"\s+[–—-]\s+", source) else ""
+        matches = [v for v in profile.get("watch_venues", []) if re.match(r"^" + re.escape(v["term"].lower()) + r"(?:\s*,|\s*$)", venue_text)]
+        if matches:
+            venue = max(matches, key=lambda v: len(v["term"]))
+            weight = max(0, min(5, int(venue.get("weight", 3))))
+            score += weight
+            _record_hit(components, "watch_venues", weight, "authors_source", venue["term"], _msg(lang, f"研究主题相关且发表于关注期刊 `{venue['term']}`。", f"Relevant topic in watched venue `{venue['term']}`."), "authors_source")
+
     topical_score = score
-    for item in positive:
-        if item["section"] != "watch_authors":
-            continue
+    authors = [i for i in positive if i["section"] == "watch_authors"]
+    for item in _concept_terms(authors, {}):
         term = item["term"]
-        needle = str(term).lower()
-        if not needle:
-            continue
-        for field_name, field_text in fields.items():
-            if needle not in field_text:
+        for field_name in ("authors_source", "alerts"):
+            if not _matches(term, fields[field_name], allow_plural=False):
                 continue
             weight = int(item.get("weight", 1))
             if field_name == "authors_source":
@@ -641,8 +691,6 @@ def score_paper(
                     weight = 0
                 else:
                     weight = min(weight, 2)
-            elif field_name != "title":
-                weight = min(weight, 1)
             if weight == 0:
                 break
             score += weight
@@ -658,13 +706,10 @@ def score_paper(
             )
             break
 
-    for item in negative:
-        term = item["term"]
-        needle = str(term).lower()
-        if not needle:
-            continue
-        for field_name, field_text in fields.items():
-            if needle in field_text:
+    for item in _concept_terms(negative, profile):
+        for field_name, field_text in content.items():
+            term = next((v for v in item["variants"] if _matches(v, field_text)), None)
+            if term:
                 weight = int(item.get("weight", 1))
                 score -= weight
                 hits.append(_TermHit(f"-{term}", -weight, "exclude_terms", field_name, []))
@@ -717,7 +762,7 @@ def score_paper(
             "title",
         )
 
-    feedback_delta, feedback_terms, feedback_tags, feedback_reasons, forced_tier = feedback_adjustment(paper, feedback, lang)
+    feedback_delta, feedback_terms, feedback_tags, feedback_reasons, forced_tier = feedback_adjustment(paper, feedback, lang, profile)
     score += feedback_delta
     _record_hit(components, "feedback_similarity", feedback_delta, "feedback", "feedback", _msg(lang, "反馈信号影响。", "Feedback signals affected the score."), "feedback")
 

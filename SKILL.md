@@ -9,6 +9,10 @@ Turn Google Scholar Alert emails into a small, personalized reading queue and cu
 
 Core rule: reduce noise before summarizing. Extract, dedupe, score against the user's current research profile, then deep-read only the highest-value papers.
 
+## Research-question briefs
+
+For a configured project with `profiles/research_questions.json` use [the research brief workflow](references/research-brief.md) for a current digest, project-based ranking or a numbered reply. Retrieve a fresh unrestricted 14-day Gmail window. Keep the full window separate from daily additions, read all review candidates and check primary text for selected papers when accessible. Rank against active questions. Up to three priority papers, including none, are allowed. Retain the exact published numbers for [feedback](references/triage-feedback.md). Separate temporary deferrals, reading status, project tags, and explicit changes in preference. Automated tiers and paper-derived token lists are not user endorsements.
+
 ## Workflow
 
 1. For a new local setup, prefer `quickstart --open` to create a project, run private-data-free checks/demos, write `QUICKSTART_REPORT.md/html` with clickable local artifact links, source recommendations, and copy-paste next commands, and open `START_HERE.html` as the first local onboarding screen. That guide includes recommended next actions plus a source setup matrix with current readiness hints for Gmail, Mail.app, mbox, BibTeX/RIS, web metadata, RSS/Atom, and arXiv. Use `quickstart` without `--open` for terminal-only setup, or `init-project` when the user wants only the scaffold. The CLI can be invoked as `python3 -m scholar_alert_reader`, an installed `scholar-alert-reader` / `scholar-reader` command, or the compatibility wrapper `python3 scripts/scholar_reader.py`.
@@ -685,3 +689,11 @@ Down-rank:
 ## Privacy
 
 Treat mailbox exports, personal bibliography imports, feed lists, fetched/local PDFs, full-text caches, and Gmail tokens as private data. Run `privacy-check` / `./privacy_check.sh --strict` before public issue reports, screenshots, zip files, or folder sharing. Do not upload raw mailbox contents, OAuth credentials, Gmail tokens, `seen_papers.json`, PDFs, or generated knowledge-base outputs unless the user explicitly asks for that.
+
+## Author and venue watch maintenance
+
+When expanding a watchlist, verify authors from the supplied paper and update the target project's profile, preserving existing preferences. Keep personal names and journal choices in project configuration, not universal defaults. `watch_authors` affects ranking of retrieved records; it does not create Google Scholar email subscriptions.
+
+`watch_venues` gives a bounded bonus only when a title/snippet matches `venue_topic_terms` and the complete venue can be identified in `authors_source`. A journal alone is not a relevance or evidence guarantee. Abbreviated/truncated venues may remain unmatched; do not infer them from generic words such as Science or Nature.
+
+When present, consult the project's `profiles/alert_watchlist.md` for author, venue and topic coverage. Distinguish configured local ranking, live source coverage, and confirmed external subscriptions. Pending queries are not active alerts. When the user requests broader coverage, check available live sources and report gaps; never imply a Gmail reader can discover papers absent from its incoming emails.

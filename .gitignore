@@ -12,6 +12,8 @@ dist/
 # Private auth
 gmail_credentials.json
 gmail_token.json
+gmail_token*.json
+gmail_credentials*.json
 client_secret*.json
 token.json
 
@@ -28,6 +30,7 @@ zotero.ris
 web_sources.txt
 feeds.txt
 reader.env
+reader.env.*
 out/
 reader_out/
 knowledge_base/

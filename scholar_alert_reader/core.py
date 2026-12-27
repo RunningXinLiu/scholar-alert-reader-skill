@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import webbrowser
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -40,6 +41,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from . import __version__
+from . import coverage
 from .ranking import scorer as ranking_scorer
 from .ranking import format as ranking_format
 from .ingest import mail as ingest_mail
@@ -159,14 +161,7 @@ TITLE_STOPWORDS = {
     "your",
 }
 
-ENTRY_RE = re.compile(
-    r'<h3\b[^>]*>\s*(?:<span\b.*?</span>\s*)?'
-    r'<a\s+href="(?P<href>[^"]+)"[^>]*class="gse_alrt_title"[^>]*>'
-    r"(?P<title>.*?)</a>\s*</h3>\s*"
-    r'<div\b[^>]*color:#006621[^>]*>(?P<meta>.*?)</div>\s*'
-    r'<div\b[^>]*class="gse_alrt_sni"[^>]*>(?P<snippet>.*?)</div>',
-    re.IGNORECASE | re.DOTALL,
-)
+ENTRY_RE = ingest_mail.ENTRY_RE
 
 
 @dataclass
@@ -1195,16 +1190,19 @@ def parse_mail_app_source(
 
 def import_gmail_dependencies():
     try:
+        from google.auth.exceptions import RefreshError
         from google.auth.transport.requests import Request
+        from google_auth_httplib2 import AuthorizedHttp
         from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
         from googleapiclient.discovery import build
+        import httplib2
     except Exception as exc:
         raise SystemExit(
             "Gmail API dependencies are not installed for this Python. "
             "Install: google-api-python-client google-auth-httplib2 google-auth-oauthlib"
         ) from exc
-    return Request, Credentials, InstalledAppFlow, build
+    return Request, Credentials, InstalledAppFlow, RefreshError, build, AuthorizedHttp, httplib2
 
 
 def python_module_available(module_name: str) -> bool:
@@ -1237,14 +1235,19 @@ def mail_app_available() -> bool:
 
 
 def gmail_service(credentials_file: Path, token_file: Path, allow_auth: bool):
-    Request, Credentials, InstalledAppFlow, build = import_gmail_dependencies()
+    Request, Credentials, InstalledAppFlow, RefreshError, build, AuthorizedHttp, httplib2 = import_gmail_dependencies()
     creds = None
     if token_file.exists():
         creds = Credentials.from_authorized_user_file(str(token_file), GMAIL_SCOPES)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                creds.refresh(Request())
+            except RefreshError:
+                if not allow_auth:
+                    raise
+                creds = None
+        if not creds or not creds.valid:
             if not allow_auth:
                 raise SystemExit(
                     f"Gmail token is missing or invalid: {token_file}\n"
@@ -1263,7 +1266,11 @@ def gmail_service(credentials_file: Path, token_file: Path, allow_auth: bool):
             os.chmod(token_file, 0o600)
         except OSError:
             pass
-    return build("gmail", "v1", credentials=creds)
+    # A proxy or captive network can leave httplib2 reads open indefinitely.  Keep
+    # each Gmail request bounded so the API client's existing retries can recover.
+    timeout_seconds = max(5.0, float(os.environ.get("SCHOLAR_ALERT_GMAIL_TIMEOUT", "45")))
+    http = AuthorizedHttp(creds, http=httplib2.Http(timeout=timeout_seconds))
+    return build("gmail", "v1", http=http)
 
 
 def gmail_query(since_days: int | None, query: str | None) -> str:
@@ -1275,6 +1282,24 @@ def gmail_query(since_days: int | None, query: str | None) -> str:
     return " ".join(parts)
 
 
+def _gmail_execute(request: Any, retries: int) -> dict:
+    # googleapiclient's short exponential backoff may finish before a per-user
+    # minute quota resets. Retry that specific condition once across the reset.
+    try:
+        return request.execute(num_retries=retries)
+    except Exception as exc:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        reason = str(getattr(exc, "content", "")).lower()
+        if not retries or status not in (403, 429) or not (
+            "userratelimitexceeded" in reason or "ratelimitexceeded" in reason
+            or ("per minute" in reason and "quota" in reason)
+        ):
+            raise
+        retry_after = str(exc.resp.get("retry-after", ""))
+        time.sleep(min(120, max(1, int(retry_after))) if retry_after.isdigit() else 62)
+        return request.execute(num_retries=0)
+
+
 def fetch_gmail_messages(
     credentials_file: Path,
     token_file: Path,
@@ -1282,50 +1307,92 @@ def fetch_gmail_messages(
     limit: int,
     query: str | None,
     allow_auth: bool,
-) -> tuple[list[Message], dict[str, int]]:
+) -> tuple[list[Message], dict[str, Any]]:
     service = gmail_service(credentials_file, token_file, allow_auth)
     q = gmail_query(since_days, query)
     counts = Counter()
     messages: list[Message] = []
     page_token = None
+    seen_pages = set()
+    seen_messages = set()
     remaining = int(limit or 0)
+    if remaining < 0:
+        raise ValueError("Gmail limit must be non-negative")
+    request_retries = max(0, min(10, int(os.environ.get("SCHOLAR_ALERT_GMAIL_RETRIES", "2"))))
+    window_end = datetime.now(timezone.utc).replace(microsecond=0)
+    if not limit and q == coverage.QUERY and os.environ.get("SCHOLAR_ALERT_REQUIRE_COMPLETE") == "1":
+        start = window_end - timedelta(days=14)
+        q = f"from:{SCHOLAR_SENDER} after:{int(start.timestamp())} before:{int(window_end.timestamp())}"
 
     while True:
         max_results = 100 if remaining <= 0 else min(100, remaining)
-        response = (
+        response = _gmail_execute(
             service.users()
             .messages()
-            .list(userId="me", q=q, maxResults=max_results, pageToken=page_token)
-            .execute()
+            .list(userId="me", q=q, maxResults=max_results, pageToken=page_token),
+            request_retries,
         )
+        counts["gmail_pages"] += 1
         ids = response.get("messages", [])
+        seen_pages.add(page_token)
         counts["gmail_message_ids"] += len(ids)
+
         for item in ids:
-            raw_response = (
-                service.users()
-                .messages()
-                .get(userId="me", id=item["id"], format="raw")
-                .execute()
-            )
+            if item["id"] in seen_messages:
+                counts["gmail_duplicate_ids"] += 1
+                continue
+            seen_messages.add(item["id"])
+            try:
+                raw_response = _gmail_execute(
+                    service.users()
+                    .messages()
+                    .get(userId="me", id=item["id"], format="raw"),
+                    request_retries,
+                )
+            except Exception:
+                # Complete the remaining pages for an exact failure count.
+                counts["gmail_message_fetch_errors"] += 1
+                continue
             raw = raw_response.get("raw", "")
             if not raw:
                 counts["gmail_empty_raw"] += 1
                 continue
-            data = base64.urlsafe_b64decode(raw.encode("ascii"))
-            messages.append(message_from_bytes(data))
+            try:
+                data = base64.b64decode(raw, altchars=b"-_", validate=True)
+                messages.append(message_from_bytes(data))
+            except (ValueError, TypeError):
+                counts["gmail_invalid_raw"] += 1
+                continue
             counts["gmail_raw_messages"] += 1
-            if remaining > 0:
-                remaining -= 1
-                if remaining <= 0:
-                    page_token = None
-                    break
+        if remaining > 0:
+            remaining -= len(ids)
         if remaining == 0 and limit:
             break
         page_token = response.get("nextPageToken")
+        if page_token in seen_pages and page_token:
+            raise RuntimeError("Incomplete Gmail retrieval: repeated page token")
         if not page_token:
             break
 
+    matched = counts["gmail_message_ids"]
+    read = counts["gmail_raw_messages"]
+    counts["gmail_failed"] = matched - read
+    counts["gmail_raw_messages"] = read
     counts["gmail_query"] = q
+    counts["gmail_limited"] = int(bool(limit))
+    counts["gmail_pagination_complete"] = not limit and not page_token
+    counts["gmail_since_days"] = since_days
+    counts["gmail_window_end"] = window_end.isoformat()
+    counts["gmail_window_start"] = (
+        (window_end - timedelta(days=max(1, since_days))).isoformat() if since_days is not None else ""
+    )
+    if matched != read or read != len(messages):
+        raise RuntimeError(
+            f"Incomplete Gmail retrieval: matched={matched}, read={read}, failed={matched-read}, "
+            f"fetch_errors={counts['gmail_message_fetch_errors']}, empty={counts['gmail_empty_raw']}, "
+            f"invalid_raw={counts['gmail_invalid_raw']}, "
+            f"duplicate_ids={counts['gmail_duplicate_ids']}. No digest or seen-state written."
+        )
     return messages, dict(counts)
 
 
@@ -1336,15 +1403,28 @@ def parse_gmail_source(
     limit: int,
     query: str | None,
     allow_auth: bool,
-) -> tuple[list[Paper], dict[str, int]]:
+) -> tuple[list[Paper], dict[str, Any]]:
     messages, gmail_counts = fetch_gmail_messages(
         credentials_file, token_file, since_days, limit, query, allow_auth
     )
     papers_by_key: dict[str, Paper] = {}
     counts = Counter(gmail_counts)
     for message in messages:
-        collect_papers_from_message(message, papers_by_key, counts, cutoff=None)
-    return list(papers_by_key.values()), dict(counts)
+        before = len(papers_by_key)
+        ingest_mail.collect_papers_from_message(
+            message, papers_by_key, counts, cutoff=None, paper_factory=Paper, group_by_title=False
+        )
+        parsed = len(papers_by_key) - before
+        expected = len(ingest_mail.TITLE_ANCHOR_RE.findall(ingest_mail.get_html_body(message)))
+        if not parsed or parsed != expected:
+            counts["gmail_parse_failed"] += 1
+    if counts["gmail_parse_failed"] and not limit:
+        raise RuntimeError(
+            f"Incomplete Gmail parsing: matched={counts['gmail_message_ids']}, "
+            f"read={counts['gmail_raw_messages']}, failed={counts['gmail_failed']}, "
+            f"parse_failed={counts['gmail_parse_failed']}. No digest or seen-state written."
+        )
+    return coverage.deduplicate(list(papers_by_key.values())), dict(counts)
 
 
 def load_seen(state_file: Path | None) -> set[str]:
@@ -1363,6 +1443,7 @@ def update_seen(state_file: Path, papers: list[Paper]) -> None:
     save_json(
         state_file,
         {
+            **(load_json(state_file) if state_file.exists() else {}),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "seen_ids": sorted(seen),
         },
@@ -7122,11 +7203,19 @@ def run(args: argparse.Namespace) -> None:
     feedback = empty_feedback() if args.no_feedback else load_feedback(feedback_file)
     ranking_library = [] if args.no_feedback else load_paper_library(kb_dir)
     seen = load_seen(state_file)
+    baseline = None
 
     if getattr(args, "source_mail_app", False):
         papers, source_counts = parse_mail_app_source(args.since_days, args.mail_limit, timeout_seconds=args.mail_timeout)
         source_label = "Mail.app Inbox"
     elif getattr(args, "source_gmail", False):
+        if os.environ.get("SCHOLAR_ALERT_REQUIRE_COMPLETE") == "1":
+            if args.gmail_limit or gmail_query(args.since_days, args.gmail_query) != coverage.QUERY:
+                raise SystemExit("Complete Gmail retrieval requires 14 days without a limit or extra filters.")
+        baseline = coverage.Baseline(
+            state_file, kb_dir, load_paper_library(kb_dir) if args.no_feedback else ranking_library,
+            load_feedback(feedback_file) if args.no_feedback else feedback,
+        )
         papers, source_counts = parse_gmail_source(
             args.gmail_credentials,
             args.gmail_token,
@@ -7156,13 +7245,18 @@ def run(args: argparse.Namespace) -> None:
         source_label = str(args.source_mbox)
     total_unique = len(papers)
     source_items = source_item_count({"source_counts": source_counts})
-    papers = apply_state(papers, seen, args.only_new)
+    if baseline is not None:
+        baseline.mark(papers)
+        window_papers = rank_papers(papers, profile, args.boost, feedback, ranking_library)
+        papers = [p for p in window_papers if p.is_new] if args.only_new else window_papers
+    else:
+        papers = apply_state(papers, seen, args.only_new)
+        papers = rank_papers(papers, profile, args.boost, feedback, ranking_library)
     papers_after_state = len(papers)
-    papers = rank_papers(papers, profile, args.boost, feedback, ranking_library)
 
     tier_counts = counts_by_tier(papers)
     summary = {
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "profile": str(args.profile or DEFAULT_PROFILE),
         "source": source_label,
         "source_mbox": str(args.source_mbox) if getattr(args, "source_mbox", None) else "",
@@ -7192,10 +7286,17 @@ def run(args: argparse.Namespace) -> None:
         "adaptive_seed_papers": len(ranking_library),
         "boost": args.boost or "",
     }
+    if baseline is not None:
+        summary.update(coverage.window_fields(window_papers, baseline))
+        summary["seen_state_updated"] = args.update_state
+        coverage.write_window(args.out_dir, window_papers, summary, snapshot_only=True)
     summary["empty_run_diagnosis"] = empty_run_diagnosis(summary)
     write_outputs(args.out_dir, kb_dir, papers, profile, summary, update_knowledge_base=not getattr(args, "no_kb_update", False))
     if args.update_state:
-        update_seen(state_file, papers)
+        if baseline is not None:
+            save_json(state_file, baseline.state_after(window_papers))
+        else:
+            update_seen(state_file, papers)
 
     print(f"Papers in digest: {len(papers)}")
     print(f"Tier counts: {dict(tier_counts)}")
@@ -7319,7 +7420,7 @@ def merge_record_metadata_into_library(kb_dir: Path, records: list[dict[str, Any
 
 def paper_best_doi(paper: Paper) -> str:
     metadata = paper.metadata or {}
-    for provider in ["zotero", "bibtex", "ris", "openalex", "crossref"]:
+    for provider in ["zotero", "bibtex", "ris", "openalex", "crossref", "gmail"]:
         value = metadata.get(provider)
         if isinstance(value, dict):
             doi = normalize_doi(str(value.get("doi", "")))

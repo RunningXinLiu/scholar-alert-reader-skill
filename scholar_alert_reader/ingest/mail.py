@@ -18,12 +18,19 @@ from . import base
 
 SCHOLAR_SENDER = "scholaralerts-noreply@google.com"
 
+# Some Scholar alerts omit the snippet and move directly to the action table.
+# Match from the anchor itself and never search through another entry for a
+# missing field. Do not depend on class/href order or on the wrapping h3 tag.
+TITLE_ANCHOR_RE = re.compile(
+    r"""<a\b(?=[^>]*\bclass\s*=\s*["'][^"']*\bgse_alrt_title\b[^"']*["'])""", re.I
+)
 ENTRY_RE = re.compile(
-    r'<h3\b[^>]*>\s*(?:<span\b.*?</span>\s*)?'
-    r'<a\s+href="(?P<href>[^"]+)"[^>]*class="gse_alrt_title"[^>]*>'
-    r'(?P<title>.*?)</a>\s*</h3>\s*'
-    r'<div\b[^>]*color:#006621[^>]*>(?P<meta>.*?)</div>\s*'
-    r'<div\b[^>]*class="gse_alrt_sni"[^>]*>(?P<snippet>.*?)</div>',
+    TITLE_ANCHOR_RE.pattern
+    + r"""(?=[^>]*\bhref\s*=\s*(?P<quote>["'])(?P<href>[^>]*?)(?P=quote))[^>]*>"""
+    r'(?P<title>(?:(?!<a\b).)*?)</a>\s*(?:</h3>\s*)?'
+    r'(?:<div\b[^>]*color:\s*#006621[^>]*>(?P<meta>(?:(?!<h3\b|<div\b).)*?)</div>\s*)?'
+    r"""(?:<div\b[^>]*\bclass\s*=\s*["'][^"']*\bgse_alrt_sni\b[^"']*["'][^>]*>"""
+    r'(?P<snippet>(?:(?!<h3\b|<div\b).)*?)</div>)?',
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -130,6 +137,8 @@ def collect_papers_from_message(
     counts: Counter,
     cutoff: datetime | None,
     paper_factory: Callable[..., Any] | None = None,
+    *,
+    group_by_title: bool = True,
 ) -> None:
     counts["messages"] += 1
     sender = decode_mime_header(message.get("from"))
@@ -155,9 +164,10 @@ def collect_papers_from_message(
         title = clean_html(match.group("title"))
         if not title:
             continue
-        key = _normalize_title(title)
-        authors_source = clean_html(match.group("meta"))
-        snippet = clean_html(match.group("snippet"))
+        # For Gmail, retain each entry until all page-level DOIs are available.
+        key = _normalize_title(title) if group_by_title else str(len(papers_by_key))
+        authors_source = clean_html(match.group("meta") or "")
+        snippet = clean_html(match.group("snippet") or "")
         url, scholar_url = resolve_scholar_url(match.group("href"))
         existing = papers_by_key.get(key)
 

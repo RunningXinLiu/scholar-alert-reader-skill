@@ -25,6 +25,139 @@ def mk_paper(**kwargs: object) -> core.Paper:
 
 
 class RankingScoringTests(unittest.TestCase):
+    def test_das_aliases_are_counted_once_at_the_strongest_profile_weight(self) -> None:
+        profile = {
+            "focus_terms": [{"term": "distributed acoustic sensing", "weight": 8}],
+            "methods": [{"term": "DAS", "weight": 4}, {"term": "distributed acoustic sensing", "weight": 4}],
+            "tier_thresholds": {"must_read": 18, "skim": 6},
+        }
+        for name in ("Distributed acoustic sensing", "DAS", "Distributed acoustic sensing (DAS)", "DAS-based"):
+            with self.subTest(name=name):
+                paper = mk_paper(title=f"{name} for pipeline leak detection", snippet="DAS arrays")
+                result = scorer.score_paper(paper, profile, None)
+                self.assertEqual(result.total, 16)
+                self.assertEqual(paper.tier, "Skim")
+                self.assertEqual(len(result.components), 1)
+                self.assertEqual(result.components[0].evidence_field, "title")
+                self.assertEqual(result.tags, {"focus", "method"})
+
+    def test_english_boundaries_do_not_block_chinese_or_hyphenated_titles(self) -> None:
+        profile = {"focus_terms": ["DAS", "surface wave", "面波"]}
+        for title, expected in [
+            ("Dastardly dashboard and pandas", []),
+            ("DAS2", []),
+            ("应用DAS观测面波", ["DAS", "面波"]),
+            ("Rayleigh and other surface‑waves", ["surface wave"]),
+        ]:
+            with self.subTest(title=title):
+                result = scorer.score_paper(mk_paper(title=title), profile, None)
+                self.assertEqual(result.matched_terms, expected)
+
+    def test_term_aliases_explicit_aliases_and_repeated_sections(self) -> None:
+        profile = {
+            "term_aliases": {"full waveform inversion": ["FWI"]},
+            "focus_terms": [{"term": "full-waveform inversion", "weight": 7}],
+            "semantic_queries": [{"term": "Full waveform inversion", "weight": 2}],
+            "methods": ["FWI"],
+        }
+        paper = mk_paper(title="FWI studies", snippet="Full waveform inversion examples")
+        result = scorer.score_paper(paper, profile, None)
+        self.assertEqual(result.total, 14)
+        self.assertEqual(result.matched_terms, ["FWI"])
+        self.assertEqual(result.components[0].evidence_field, "title")
+        self.assertEqual(result.total, sum(c.value for c in result.components))
+
+    def test_alert_labels_and_author_surnames_do_not_create_topic_evidence(self) -> None:
+        paper = mk_paper(title="Library management", alerts=["DAS"], authors_source="A Das, L Pang")
+        profile = {"methods": ["DAS"], "watch_authors": ["L Pan"]}
+        result = scorer.score_paper(paper, profile, None)
+        self.assertEqual(result.total, 0)
+        self.assertEqual(result.matched_terms, [])
+
+    def test_feedback_and_exclusions_are_token_aware(self) -> None:
+        profile = {"exclude_terms": ["course", "DAS"]}
+        feedback = {"terms": [{"term": "DAS", "direction": "negative", "weight": 4}]}
+        result = scorer.score_paper(mk_paper(title="Dashboard discourse"), profile, None, feedback)
+        self.assertEqual(result.total, 0)
+        result = scorer.score_paper(mk_paper(title="DAS measurements"), profile, None, feedback)
+        self.assertIn("-DAS", result.matched_terms)
+        self.assertIn("user:-DAS", result.matched_terms)
+
+    def test_paper_derived_terms_never_accumulate_or_create_conflicting_feedback(self) -> None:
+        paper = mk_paper(title="Animal responses to ambient acoustic noise and surface waves")
+        terms = [
+            {"term": word, "direction": "positive", "weight": 4, "sources": ["paper"],
+             "source_paper_ids": ["one", "two"]}
+            for word in ("noise", "surface", "wave", "ambient", "acoustic", "ambient acoustic noise")
+        ]
+        terms.append({"term": "noise", "direction": "negative", "weight": 2, "sources": ["paper"]})
+        feedback = {"terms": terms}
+        before = repr(feedback)
+        result = scorer.score_paper(paper, {}, None, feedback)
+        self.assertEqual(result.total, 0)
+        self.assertEqual(result.matched_terms, [])
+        self.assertNotIn("feedback", result.tags)
+        self.assertEqual(repr(feedback), before)
+
+    def test_paper_feedback_still_has_a_single_bounded_affinity_signal(self) -> None:
+        paper = mk_paper(id="other", title="Crustal imaging with seismic ambient noise tomography")
+        seed = mk_paper(id="seed", title=paper.title)
+        feedback = {
+            "papers": {"seed": {"status": "interested"}},
+            "terms": [{"term": word, "weight": 4, "sources": ["paper"]} for word in paper.title.split()],
+        }
+        result = scorer.score_paper(paper, {}, None, feedback, [seed])
+        self.assertEqual(result.total, 6)
+        self.assertEqual(result.matched_terms, [f"similar:{seed.title}"])
+        self.assertEqual(result.tags, {"adaptive"})
+
+    def test_manual_terms_keep_weights_and_override_paper_derived_aliases(self) -> None:
+        paper = mk_paper(title="Full waveform inversion (FWI) for surface imaging")
+        profile = {"term_aliases": {"full waveform inversion": ["FWI"]}}
+        feedback = {"terms": [
+            {"term": "full waveform inversion", "weight": 99, "direction": "negative", "sources": ["paper"]},
+            {"term": "FWI", "weight": 5, "direction": "positive", "sources": ["manual"]},
+            {"term": "Full-waveform inversion", "weight": 3, "direction": "positive", "sources": ["paper", "manual"]},
+            {"term": "imaging", "weight": 2, "direction": "negative", "sources": ["paper", "manual"]},
+            {"term": "surface", "weight": 1, "direction": "positive"},
+        ]}
+        result = scorer.score_paper(paper, profile, None, feedback)
+        self.assertEqual(result.total, 5 - 2 + 1)
+        self.assertEqual(set(result.matched_terms), {"user:full waveform inversion", "user:-imaging", "user:surface"})
+
+    def test_machine_priority_reading_progress_and_deferral_are_not_training_labels(self) -> None:
+        profile = {"adaptive_ranking": {"enabled": True, "seed_tiers": ["Must read"]}}
+        seed = mk_paper(id="seed", title="Sparse ambient noise tomography", tier="Must read")
+        target = mk_paper(id="target", title=seed.title)
+        for record in (None, {}, {"reading_status": "read"}, {"reading_status": "reading"},
+                       {"status": "neutral", "defer_until": "2099-03-02", "project": "noise"}):
+            with self.subTest(record=record):
+                feedback = {"papers": {"seed": record}} if record is not None else None
+                result = scorer.score_paper(target, profile, None, feedback, [seed])
+                self.assertEqual(result.total, 0)
+                self.assertNotIn("adaptive", result.tags)
+        feedback = {"papers": {"seed": {"reading_status": "read", "signals": {"more_like_this": True}}}}
+        self.assertGreater(scorer.score_paper(target, profile, None, feedback, [seed]).total, 0)
+
+    def test_feedback_similarity_ignores_auto_tags_alerts_and_prior_scores(self) -> None:
+        shared = {"alerts": ["sparse ambient noise tomography"], "tags": ["waveform", "modeling"],
+                  "matched_terms": ["earthquake detection"]}
+        seed = mk_paper(id="seed", title="Offshore arrays", **shared)
+        target = mk_paper(id="other", title="Hydraulic methods", **shared)
+        feedback = {"papers": {"seed": {"status": "interested"}}}
+        self.assertEqual(scorer.score_paper(target, {}, None, feedback, [seed]).total, 0)
+
+    def test_archive_is_local_until_user_requests_fewer_similar_papers(self) -> None:
+        seed = mk_paper(id="seed", title="Seismic monitoring with dense arrays")
+        target = mk_paper(id="other", title=seed.title)
+        feedback = {"papers": {"seed": {"status": "archive"}}}
+        self.assertEqual(scorer.score_paper(seed, {}, None, feedback, [seed]).forced_tier, "Archive")
+        self.assertEqual(scorer.score_paper(target, {}, None, feedback, [seed]).total, 0)
+        feedback["papers"]["seed"]["signals"] = {"less_like_this": True}
+        self.assertLess(scorer.score_paper(target, {}, None, feedback, [seed]).total, 0)
+        seed.title = "Wholly unrelated topic"
+        self.assertEqual(scorer.score_paper(target, {}, None, feedback, [seed]).total, 0)
+
     def test_score_breakdown_matches_legacy_score(self) -> None:
         paper = mk_paper(
             id="p1",
